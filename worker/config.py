@@ -29,6 +29,7 @@ REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 QUEUE_KEY = "pneumonia:queue"
 JOB_KEY_PREFIX = "pneumonia:job:"
 LOCK_KEY_PREFIX = "pneumonia:lock:"
+RESULT_CHANNEL_PREFIX = "pneumonia:result:"
 
 JOB_TTL_SECONDS = 60 * 60  # 1시간
 

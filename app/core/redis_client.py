@@ -1,6 +1,6 @@
 """Redis 연결 관리.
 
-폐렴 예측 작업 큐(Queue)와 작업 상태 저장에 사용한다.
+폐렴 예측 작업 큐(Queue), 작업 상태, 결과 Pub/Sub 채널에 사용한다.
 FastAPI는 비동기 서버이므로 redis.asyncio 클라이언트를 쓴다.
 """
 
@@ -8,14 +8,13 @@ import redis.asyncio as redis
 
 from app.core.config import settings
 
-# 큐/작업 상태 키 규칙 (worker/config.py 와 반드시 일치해야 한다)
+# 큐/작업 상태/채널 키 규칙 (worker/config.py 와 반드시 일치해야 한다)
 QUEUE_KEY = "pneumonia:queue"
 JOB_KEY_PREFIX = "pneumonia:job:"
 LOCK_KEY_PREFIX = "pneumonia:lock:"
-
+RESULT_CHANNEL_PREFIX = "pneumonia:result:"
 JOB_TTL_SECONDS = 60 * 60  # 1시간
 LOCK_TTL_SECONDS = 60 * 10  # 10분
-
 
 # 커넥션 풀은 클라이언트 내부에서 관리되므로 모듈 단위로 하나만 만든다.
 redis_client = redis.Redis(
@@ -36,3 +35,11 @@ def job_key(job_id: str) -> str:
 
 def lock_key(record_id: int) -> str:
     return f"{LOCK_KEY_PREFIX}{record_id}"
+
+
+def result_channel(job_id: str) -> str:
+    """Worker가 예측 결과를 publish하는 채널.
+
+    FastAPI는 이 채널을 subscribe해서 결과가 오는 순간 응답한다.
+    """
+    return f"{RESULT_CHANNEL_PREFIX}{job_id}"

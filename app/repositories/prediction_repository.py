@@ -3,6 +3,8 @@
 DB 쿼리만 담당한다. 업무 판단(404, 422 등)은 service가 한다.
 """
 
+from decimal import Decimal
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -84,3 +86,29 @@ class PredictionRepository:
             .order_by(AIAnalysisResult.created_at.desc())
         )
         return list(result.scalars().all())
+
+    @staticmethod
+    async def create(
+        db: AsyncSession,
+        record_id: int,
+        is_pneumonia: bool,
+        confidence: float,
+        ai_model: str,
+        heatmap_url: str | None = None,
+    ) -> AIAnalysisResult:
+        """예측 결과를 저장한다.
+
+        이번 Pub/Sub 아키텍처에서는 Worker가 아니라 FastAPI가
+        결과를 받는 시점에 이 메서드를 통해 저장한다.
+        """
+        result = AIAnalysisResult(
+            record_id=record_id,
+            is_pneumonia=is_pneumonia,
+            confidence=Decimal(str(round(confidence, 4))),
+            heatmap_url=heatmap_url,
+            ai_model=ai_model,
+        )
+        db.add(result)
+        await db.commit()
+        await db.refresh(result)
+        return result

@@ -9,7 +9,12 @@ services:
       # config.py 의 기본값(localhost)을 컨테이너 네트워크의 서비스명으로 덮어쓴다.
       # (환경변수가 .env 파일보다 우선한다)
       DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${DB_NAME}
+      DB_USER: root
+      DB_PASSWORD: ${DB_ROOT_PASSWORD}
       REDIS_HOST: redis
+      REDIS_PORT: 6379
     ports:
       - "8000:8000"
     volumes:
@@ -43,7 +48,7 @@ services:
   # 모델 추론 전담 프로세스.
   # 모델을 독점하므로 동시 요청으로 인한 내부 상태 꼬임이 없다.
   # 처리량을 늘리려면: docker compose up --scale worker=2
-  worker:
+  ai-worker:
     build:
       context: .
       dockerfile: worker/Dockerfile
@@ -80,8 +85,9 @@ services:
     ports:
       - "${DB_PORT}:3306"
     healthcheck:
-      test: ["CMD", "mysqladmin" ,"ping", "-h", "localhost"]
-      timeout: 20s
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${DB_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
       retries: 5
 
 

@@ -4,16 +4,16 @@ Revision ID: c1a7f30d9e42
 Revises: 7b1c9e42f008
 """
 
-from typing import Sequence, Union
+from collections.abc import Sequence
 
-from alembic import op
 import sqlalchemy as sa
 
+from alembic import op
 
 revision: str = "c1a7f30d9e42"
-down_revision: Union[str, Sequence[str], None] = "7b1c9e42f008"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = "7b1c9e42f008"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:

@@ -11,7 +11,7 @@
 """
 
 import redis.asyncio as redis
-from fastapi import APIRouter, Depends, Path, status
+from fastapi import APIRouter, Depends, Path, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db.databases import async_get_db
@@ -19,6 +19,7 @@ from app.core.redis_client import get_redis
 from app.core.security import require_roles
 from app.models.user import Role, User
 from app.schemas.prediction import (
+    PredictionJobResponse,
     PredictionListResponse,
     PredictionRequestResponse,
 )
@@ -39,11 +40,13 @@ require_approved_user = require_roles(Role.STAFF, Role.ADMIN)
     summary="폐렴 예측 요청",
     responses={
         200: {"description": "예측 완료(캐시 또는 새 추론 결과)를 응답"},
+        202: {"description": "3초 내 미완료, 작업 상태 URL을 응답"},
         422: {"description": "X-ray 이미지가 없어 예측 불가"},
-        504: {"description": "결과 대기 시간 초과"},
+        503: {"description": "신규 작업인데 Redis를 사용할 수 없음"},
     },
 )
 async def request_prediction(
+    response: Response,
     record_id: int = Path(..., ge=1),
     current_user: User = Depends(require_approved_user),
     db: AsyncSession = Depends(async_get_db),
@@ -58,7 +61,23 @@ async def request_prediction(
     body, status_code = await PredictionService.request_prediction(
         db, redis_client, record_id
     )
+    response.status_code = status_code
     return body
+
+
+@router.get(
+    "/predictions/jobs/{job_id}",
+    response_model=PredictionJobResponse,
+    status_code=status.HTTP_200_OK,
+    summary="폐렴 예측 작업 상태 조회",
+)
+async def get_prediction_job(
+    job_id: str = Path(..., min_length=32, max_length=32),
+    current_user: User = Depends(require_approved_user),
+    db: AsyncSession = Depends(async_get_db),
+    redis_client: redis.Redis = Depends(get_redis),
+):
+    return await PredictionService.get_job(db, redis_client, job_id)
 
 
 # [REQ-PRED-002] 폐렴 예측 결과 목록 조회

@@ -11,12 +11,18 @@ import os
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 
-QUEUE_KEY = "pneumonia:queue"
+TASK_STREAM_KEY = "pneumonia:tasks"
+RESULT_STREAM_KEY = "pneumonia:results"
+TASK_DLQ_KEY = "pneumonia:tasks:dlq"
+TASK_CONSUMER_GROUP = "pneumonia-workers"
 JOB_KEY_PREFIX = "pneumonia:job:"
 LOCK_KEY_PREFIX = "pneumonia:lock:"
 RESULT_CHANNEL_PREFIX = "pneumonia:result:"
 
 JOB_TTL_SECONDS = 60 * 60  # 1시간
+TASK_CLAIM_IDLE_MS = 60_000
+MAX_TASK_ATTEMPTS = 3
+TASK_BACKOFF_SECONDS = (1, 2, 4)
 
 # --- 파일 ---
 # 업로드된 X-ray 이미지가 저장된 위치.

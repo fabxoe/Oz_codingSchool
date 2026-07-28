@@ -26,14 +26,25 @@ services:
       timeout: 5s
       retries: 3
     depends_on:
-      - mysql
-      - redis
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   # 폐렴 예측 작업 큐(Task Queue) + Pub/Sub 결과 전달
   redis:
     image: redis:8
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+    restart: unless-stopped
     ports:
       - "6379:6379"
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -62,8 +73,10 @@ services:
       - ./worker/models:/app/worker/models
       # API 서버가 저장한 X-ray 이미지를 읽어야 한다
       - media_volume:/app/media
+    restart: unless-stopped
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
 
   mysql:
     image: mysql:8.0
@@ -85,3 +98,4 @@ services:
 volumes:
   mysql_volume:
   media_volume:
+  redis_data:

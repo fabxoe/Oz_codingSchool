@@ -8,13 +8,22 @@ import redis.asyncio as redis
 
 from app.core.config import settings
 
-# 큐/작업 상태/채널 키 규칙 (worker/config.py 와 반드시 일치해야 한다)
-QUEUE_KEY = "pneumonia:queue"
+# Stream/작업 상태/채널 키 규칙 (worker/config.py 와 반드시 일치해야 한다)
+TASK_STREAM_KEY = "pneumonia:tasks"
+RESULT_STREAM_KEY = "pneumonia:results"
+TASK_DLQ_KEY = "pneumonia:tasks:dlq"
+RESULT_DLQ_KEY = "pneumonia:results:dlq"
+TASK_CONSUMER_GROUP = "pneumonia-workers"
+RESULT_CONSUMER_GROUP = "pneumonia-api"
 JOB_KEY_PREFIX = "pneumonia:job:"
 LOCK_KEY_PREFIX = "pneumonia:lock:"
 RESULT_CHANNEL_PREFIX = "pneumonia:result:"
 JOB_TTL_SECONDS = 60 * 60  # 1시간
 LOCK_TTL_SECONDS = 60 * 10  # 10분
+TASK_CLAIM_IDLE_MS = 60_000
+RESULT_CLAIM_IDLE_MS = 30_000
+MAX_TASK_ATTEMPTS = 3
+MAX_RESULT_ATTEMPTS = 10
 
 # 커넥션 풀은 클라이언트 내부에서 관리되므로 모듈 단위로 하나만 만든다.
 redis_client = redis.Redis(
@@ -27,6 +36,19 @@ redis_client = redis.Redis(
 async def get_redis() -> redis.Redis:
     """FastAPI 의존성으로 주입할 Redis 클라이언트."""
     return redis_client
+
+
+async def ensure_consumer_group(
+    client: redis.Redis,
+    stream: str,
+    group: str,
+) -> None:
+    """기존 backlog도 읽도록 0-0에서 Consumer Group을 만든다."""
+    try:
+        await client.xgroup_create(stream, group, id="0-0", mkstream=True)
+    except redis.ResponseError as error:
+        if "BUSYGROUP" not in str(error):
+            raise
 
 
 def job_key(job_id: str) -> str:

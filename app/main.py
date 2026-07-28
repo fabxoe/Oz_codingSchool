@@ -1,4 +1,6 @@
+import asyncio
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -11,8 +13,27 @@ from app.apis.auth_api import router as auth_router
 from app.apis.medical_record_api import router as medical_record_router
 from app.apis.patient_api import router as patient_router
 from app.apis.prediction_api import router as prediction_router
+from app.core.redis_client import redis_client
+from app.services.result_consumer import PredictionResultConsumer
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    del app
+    consumer = PredictionResultConsumer(redis_client)
+    consumer_task = asyncio.create_task(
+        consumer.run(),
+        name="prediction-result-consumer",
+    )
+    try:
+        yield
+    finally:
+        consumer_task.cancel()
+        await asyncio.gather(consumer_task, return_exceptions=True)
+        await redis_client.aclose()
+
+
+app = FastAPI(lifespan=lifespan)
 
 # Router 등록 (반드시 하단 catch_all 보다 위에서 등록할 것)
 app.include_router(auth_router)

@@ -4,6 +4,7 @@ import unittest
 from shared.task_contract import (
     PREDICT_PNEUMONIA_TASK,
     SCHEMA_VERSION,
+    PredictionResultMessage,
     PredictionTask,
     TaskValidationError,
 )
@@ -76,6 +77,29 @@ class PredictionTaskContractTests(unittest.TestCase):
 
         with self.assertRaises(TaskValidationError):
             PredictionTask.from_mapping(task)
+
+    def test_result_stream_round_trip(self) -> None:
+        task = PredictionTask.create(
+            job_id="job-1",
+            record_id=7,
+            xray_image_id=19,
+            image_url="/media/xray/test.png",
+            ai_model="pneumonia_ensemble_v1",
+        )
+        result = PredictionResultMessage.create(
+            task=task,
+            is_pneumonia=True,
+            confidence=0.8123,
+            queue_wait_seconds=0.1,
+            inference_seconds=0.2,
+            total_seconds=0.3,
+        )
+
+        restored = PredictionResultMessage.from_mapping(
+            result.to_stream_fields()
+        )
+
+        self.assertEqual(restored, result)
 
 
 if __name__ == "__main__":

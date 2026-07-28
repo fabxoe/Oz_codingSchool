@@ -12,6 +12,13 @@ import redis
 
 from worker import config
 
+LOCK_RELEASE_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
 
 def create_redis_client() -> redis.Redis:
     return redis.Redis(
@@ -28,6 +35,19 @@ def job_key(job_id: str) -> str:
     return f"{config.JOB_KEY_PREFIX}{job_id}"
 
 
+def ensure_task_consumer_group(client: redis.Redis) -> None:
+    try:
+        client.xgroup_create(
+            config.TASK_STREAM_KEY,
+            config.TASK_CONSUMER_GROUP,
+            id="0-0",
+            mkstream=True,
+        )
+    except redis.ResponseError as error:
+        if "BUSYGROUP" not in str(error):
+            raise
+
+
 def lock_key(xray_image_id: int, ai_model: str) -> str:
     return f"{config.LOCK_KEY_PREFIX}{xray_image_id}:{ai_model}"
 
@@ -38,15 +58,12 @@ def release_lock(
     ai_model: str,
     job_id: str,
 ) -> bool:
-    script = """
-    if redis.call('GET', KEYS[1]) == ARGV[1] then
-        return redis.call('DEL', KEYS[1])
-    end
-    return 0
-    """
     return bool(
         client.eval(
-            script, 1, lock_key(xray_image_id, ai_model), job_id
+            LOCK_RELEASE_SCRIPT,
+            1,
+            lock_key(xray_image_id, ai_model),
+            job_id,
         )
     )
 

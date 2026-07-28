@@ -1,180 +1,406 @@
-"""폐렴 예측 Worker.
-
-Redis 큐에서 작업을 하나씩 꺼내 모델 추론을 수행하고,
-결과를 ai_analysis_results 테이블에 저장한 뒤 작업 상태를 갱신한다.
-
-이 프로세스가 모델을 독점하므로 동시 요청으로 인한 내부 상태 꼬임이 없다.
-처리량을 늘리려면 프로세스를 늘린다: docker compose up --scale worker=2
-"""
+"""Redis Streams Consumer Group 기반 폐렴 예측 Worker."""
 
 from __future__ import annotations
 
 import json
+import os
+import socket
 import time
 import traceback
-from datetime import datetime
-from decimal import Decimal
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import redis
-from sqlalchemy import create_engine, text
 
+from shared.task_contract import (
+    PredictionResultMessage,
+    PredictionTask,
+    TaskValidationError,
+    utc_now_iso,
+)
 from worker import config
-from worker.model import PneumoniaEnsemble
-from worker.redis_client import job_key, lock_key, redis_client
+from worker.redis_client import (
+    LOCK_RELEASE_SCRIPT,
+    create_redis_client,
+    ensure_task_consumer_group,
+    job_key,
+    lock_key,
+    result_channel,
+)
 
-
-def log(message: str) -> None:
-    """컨테이너 로그에 바로 보이도록 시각을 붙여 출력한다."""
-    print(f"[worker {datetime.now():%H:%M:%S}] {message}", flush=True)
-
+def log(event: str, *, level: str = "info", **fields: Any) -> None:
+    print(
+        json.dumps(
+            {
+                "timestamp": utc_now_iso(),
+                "level": level,
+                "service": "ai-worker",
+                "event": event,
+                **fields,
+            },
+            ensure_ascii=False,
+            default=str,
+        ),
+        flush=True,
+    )
 
 def resolve_image_path(image_url: str) -> Path:
-    """DB에 저장된 URL을 실제 파일 경로로 바꾼다.
-
-    "/media/xray/abc.png"  ->  MEDIA_ROOT/xray/abc.png
-    """
     relative = image_url.removeprefix("/media/").lstrip("/")
     return Path(config.MEDIA_ROOT) / relative
 
 
 class PredictionWorker:
+    def __init__(self, *, redis_client=None, predictor=None) -> None:
+        self.consumer_name = os.getenv(
+            "WORKER_NAME",
+            f"{socket.gethostname()}-{os.getpid()}",
+        )
+        log("redis_connecting", consumer=self.consumer_name)
+        self.redis = redis_client or create_redis_client()
 
-    def __init__(self) -> None:
-        log("Redis 연결 중...")
-        # 연결 설정은 worker/redis_client.py 에서 관리한다.
-        self.redis = redis_client
+        if predictor is None:
+            # app/dev 환경에는 수백 MB의 AI 의존성이 없다. 실제 Worker가 모델을
+            # 만들 때만 torch 기반 모듈을 import한다.
+            from worker.model import PneumoniaEnsemble
 
-        log("DB 연결 중...")
-        # pool_pre_ping: 오래 대기하다 끊긴 커넥션을 자동으로 되살린다.
-        self.engine = create_engine(config.DATABASE_URL, pool_pre_ping=True)
-
-        log("모델 로딩 중... (약 609MB, 시간이 걸립니다)")
-        started = time.time()
-        self.predictor = PneumoniaEnsemble()
-        log(f"모델 로딩 완료 ({time.time() - started:.1f}초)")
-
-    # ------------------------------------------------------------
-    # 작업 상태 관리
-    # ------------------------------------------------------------
-
-    def _update_job(self, job_id: str, **fields) -> None:
-        key = job_key(job_id)
-        self.redis.hset(key, mapping={k: str(v) for k, v in fields.items()})
-        self.redis.expire(key, config.JOB_TTL_SECONDS)
-
-    def _release_lock(self, record_id: int) -> None:
-        self.redis.delete(lock_key(record_id))
-
-    # ------------------------------------------------------------
-    # DB
-    # ------------------------------------------------------------
-
-    def _fetch_image_url(self, record_id: int) -> str | None:
-        """진료기록에 연결된 X-ray 이미지 URL을 가져온다."""
-        with self.engine.connect() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT image_url FROM xray_images "
-                    "WHERE record_id = :record_id "
-                    "ORDER BY id DESC LIMIT 1"
-                ),
-                {"record_id": record_id},
-            ).first()
-        return row[0] if row else None
-
-    def _save_result(self, record_id: int, result: dict) -> int:
-        """예측 결과를 저장하고 생성된 행의 id를 반환한다."""
-        with self.engine.begin() as connection:
-            inserted = connection.execute(
-                text(
-                    "INSERT INTO ai_analysis_results "
-                    "(record_id, is_pneumonia, confidence, heatmap_url, ai_model, created_at) "
-                    "VALUES (:record_id, :is_pneumonia, :confidence, NULL, :ai_model, NOW())"
-                ),
-                {
-                    "record_id": record_id,
-                    "is_pneumonia": bool(result["is_pneumonia"]),
-                    # Numeric(5,4) 컬럼에 맞춰 소수점 4자리로 저장한다.
-                    "confidence": Decimal(str(round(float(result["confidence"]), 4))),
-                    "ai_model": config.AI_MODEL_NAME,
-                },
+            log("model_loading", model=config.AI_MODEL_NAME)
+            started = time.perf_counter()
+            predictor = PneumoniaEnsemble()
+            log(
+                "model_loaded",
+                model=config.AI_MODEL_NAME,
+                elapsed_seconds=round(time.perf_counter() - started, 3),
             )
-            return int(inserted.lastrowid)
+        self.predictor = predictor
+        self.handlers: dict[str, Callable[[PredictionTask], dict[str, object]]] = {
+            "predict_pneumonia": self.predict_pneumonia,
+        }
 
-    # ------------------------------------------------------------
-    # 작업 처리
-    # ------------------------------------------------------------
+    def _update_job(self, job_id: str, **fields: Any) -> None:
+        key = job_key(job_id)
+        pipeline = self.redis.pipeline(transaction=True)
+        pipeline.hset(key, mapping={key: str(value) for key, value in fields.items()})
+        pipeline.expire(key, config.JOB_TTL_SECONDS)
+        pipeline.execute()
 
-    def handle(self, task: dict) -> None:
-        job_id = task["job_id"]
-        record_id = int(task["record_id"])
-
-        log(f"작업 시작 job={job_id} record={record_id}")
-        self._update_job(job_id, status="processing")
-
-        # 1. 이미지 경로 확인
-        image_url = self._fetch_image_url(record_id)
-        if image_url is None:
-            raise FileNotFoundError("진료기록에 연결된 X-ray 이미지가 없습니다.")
-
-        image_path = resolve_image_path(image_url)
+    def predict_pneumonia(self, task: PredictionTask) -> dict[str, object]:
+        if task.ai_model != config.AI_MODEL_NAME:
+            raise ValueError(f"지원하지 않는 AI 모델입니다: {task.ai_model}")
+        image_path = resolve_image_path(task.image_url)
         if not image_path.exists():
             raise FileNotFoundError(f"이미지 파일을 찾을 수 없습니다: {image_path}")
+        return self.predictor.predict(image_path)
 
-        # 2. 추론
-        started = time.time()
-        result = self.predictor.predict(image_path)
-        elapsed = time.time() - started
+    def handle(self, task: PredictionTask) -> PredictionResultMessage:
+        queued_at = datetime.fromisoformat(task.created_at)
+        if queued_at.tzinfo is None:
+            queued_at = queued_at.replace(tzinfo=UTC)
+        queue_wait_seconds = max(
+            0.0,
+            (datetime.now(UTC) - queued_at).total_seconds(),
+        )
         log(
-            f"추론 완료 ({elapsed:.2f}초) "
-            f"폐렴={result['is_pneumonia']} confidence={result['confidence']:.4f}"
+            "task_started",
+            consumer=self.consumer_name,
+            job_id=task.job_id,
+            task_name=task.task_name,
+            record_id=task.record_id,
+            xray_image_id=task.xray_image_id,
+            ai_model=task.ai_model,
+            attempt=task.attempt,
+            queue_wait_seconds=round(queue_wait_seconds, 3),
+        )
+        self._update_job(
+            task.job_id,
+            status="processing",
+            attempt=task.attempt,
+            consumer=self.consumer_name,
         )
 
-        # 3. 저장
-        result_id = self._save_result(record_id, result)
+        handler = self.handlers.get(task.task_name)
+        if handler is None:
+            raise ValueError(f"등록되지 않은 작업입니다: {task.task_name}")
+        started = time.perf_counter()
+        result = handler(task)
+        inference_seconds = time.perf_counter() - started
+        total_seconds = queue_wait_seconds + inference_seconds
+        message = PredictionResultMessage.create(
+            task=task,
+            is_pneumonia=bool(result["is_pneumonia"]),
+            confidence=float(result["confidence"]),
+            queue_wait_seconds=queue_wait_seconds,
+            inference_seconds=inference_seconds,
+            total_seconds=total_seconds,
+        )
+        log(
+            "inference_completed",
+            job_id=task.job_id,
+            is_pneumonia=message.is_pneumonia,
+            confidence=round(message.confidence, 4),
+            inference_seconds=round(inference_seconds, 3),
+            total_seconds=round(total_seconds, 3),
+        )
+        return message
 
-        # 4. 상태 갱신
-        self._update_job(job_id, status="done", result_id=result_id)
-        self._release_lock(record_id)
-        log(f"작업 완료 job={job_id} result_id={result_id}")
+    def _delivery_count(self, entry_id: str) -> int:
+        pending = self.redis.xpending_range(
+            config.TASK_STREAM_KEY,
+            config.TASK_CONSUMER_GROUP,
+            min=entry_id,
+            max=entry_id,
+            count=1,
+        )
+        if not pending:
+            return 1
+        return int(pending[0].get("times_delivered", 1))
+
+    def _complete(
+        self,
+        entry_id: str,
+        task: PredictionTask,
+        result: PredictionResultMessage,
+    ) -> None:
+        """Result 기록부터 Task ACK까지 Redis transaction으로 완료한다."""
+        pipeline = self.redis.pipeline(transaction=True)
+        pipeline.xadd(config.RESULT_STREAM_KEY, result.to_stream_fields())
+        pipeline.hset(
+            job_key(task.job_id),
+            mapping={
+                "status": "inference_done",
+                "attempt": str(task.attempt),
+                "completed_at": result.completed_at,
+            },
+        )
+        pipeline.expire(job_key(task.job_id), config.JOB_TTL_SECONDS)
+        pipeline.publish(
+            result_channel(task.job_id),
+            json.dumps(
+                {
+                    "status": "inference_done",
+                    "job_id": task.job_id,
+                }
+            ),
+        )
+        pipeline.xack(
+            config.TASK_STREAM_KEY,
+            config.TASK_CONSUMER_GROUP,
+            entry_id,
+        )
+        pipeline.xdel(config.TASK_STREAM_KEY, entry_id)
+        pipeline.execute()
+        log("task_completed", job_id=task.job_id, stream_id=entry_id)
+
+    def _retry_or_dlq(
+        self,
+        entry_id: str,
+        task: PredictionTask,
+        error: Exception,
+    ) -> None:
+        if task.attempt < config.MAX_TASK_ATTEMPTS:
+            backoff_seconds = config.TASK_BACKOFF_SECONDS[task.attempt - 1]
+            self._update_job(
+                task.job_id,
+                status="retrying",
+                attempt=task.attempt,
+                next_attempt=task.attempt + 1,
+                error=str(error),
+            )
+            log(
+                "task_retry_scheduled",
+                level="warning",
+                job_id=task.job_id,
+                attempt=task.attempt,
+                backoff_seconds=backoff_seconds,
+                error=str(error),
+            )
+            time.sleep(backoff_seconds)
+            retry_task = task.with_attempt(task.attempt + 1)
+            pipeline = self.redis.pipeline(transaction=True)
+            pipeline.xadd(
+                config.TASK_STREAM_KEY,
+                retry_task.to_stream_fields(),
+            )
+            pipeline.xack(
+                config.TASK_STREAM_KEY,
+                config.TASK_CONSUMER_GROUP,
+                entry_id,
+            )
+            pipeline.xdel(config.TASK_STREAM_KEY, entry_id)
+            pipeline.execute()
+            return
+
+        backoff_seconds = config.TASK_BACKOFF_SECONDS[task.attempt - 1]
+        log(
+            "task_dlq_scheduled",
+            level="warning",
+            job_id=task.job_id,
+            attempt=task.attempt,
+            backoff_seconds=backoff_seconds,
+        )
+        time.sleep(backoff_seconds)
+        failed_at = utc_now_iso()
+        dlq_fields = {
+            **task.to_stream_fields(),
+            "source_entry_id": entry_id,
+            "error": str(error),
+            "failed_at": failed_at,
+        }
+        failure_payload = json.dumps(
+            {
+                "status": "failed",
+                "job_id": task.job_id,
+                "error": str(error),
+            }
+        )
+        pipeline = self.redis.pipeline(transaction=True)
+        pipeline.xadd(config.TASK_DLQ_KEY, dlq_fields)
+        pipeline.hset(
+            job_key(task.job_id),
+            mapping={
+                "status": "failed",
+                "attempt": str(task.attempt),
+                "error": str(error),
+                "failed_at": failed_at,
+            },
+        )
+        pipeline.expire(job_key(task.job_id), config.JOB_TTL_SECONDS)
+        pipeline.publish(result_channel(task.job_id), failure_payload)
+        pipeline.eval(
+            LOCK_RELEASE_SCRIPT,
+            1,
+            lock_key(task.xray_image_id, task.ai_model),
+            task.job_id,
+        )
+        pipeline.xack(
+            config.TASK_STREAM_KEY,
+            config.TASK_CONSUMER_GROUP,
+            entry_id,
+        )
+        pipeline.xdel(config.TASK_STREAM_KEY, entry_id)
+        pipeline.execute()
+        log(
+            "task_moved_to_dlq",
+            level="error",
+            job_id=task.job_id,
+            stream_id=entry_id,
+            attempt=task.attempt,
+        )
+
+    def _reject_invalid(self, entry_id: str, fields: dict, error: Exception) -> None:
+        pipeline = self.redis.pipeline(transaction=True)
+        pipeline.xadd(
+            config.TASK_DLQ_KEY,
+            {
+                "source_entry_id": entry_id,
+                "payload": json.dumps(fields, default=str),
+                "error": str(error),
+                "failed_at": utc_now_iso(),
+            },
+        )
+        pipeline.xack(
+            config.TASK_STREAM_KEY,
+            config.TASK_CONSUMER_GROUP,
+            entry_id,
+        )
+        pipeline.xdel(config.TASK_STREAM_KEY, entry_id)
+        pipeline.execute()
+        log(
+            "invalid_task_moved_to_dlq",
+            level="error",
+            stream_id=entry_id,
+            error=str(error),
+        )
+
+    def _process_entry(self, entry_id: str, fields: dict) -> None:
+        try:
+            task = PredictionTask.from_mapping(fields)
+        except TaskValidationError as error:
+            self._reject_invalid(entry_id, fields, error)
+            return
+
+        deliveries = self._delivery_count(entry_id)
+        effective_attempt = max(task.attempt, deliveries)
+        task = task.with_attempt(effective_attempt)
+        if effective_attempt > config.MAX_TASK_ATTEMPTS:
+            self._retry_or_dlq(
+                entry_id,
+                task.with_attempt(config.MAX_TASK_ATTEMPTS),
+                RuntimeError("최대 처리 횟수를 초과한 Pending 작업"),
+            )
+            return
+
+        try:
+            result = self.handle(task)
+            self._complete(entry_id, task, result)
+        except Exception as error:  # noqa: BLE001 - Worker 지속 실행
+            log(
+                "task_failed",
+                level="error",
+                job_id=task.job_id,
+                attempt=task.attempt,
+                error=str(error),
+            )
+            traceback.print_exc()
+            self._retry_or_dlq(entry_id, task, error)
+
+    def _claim_stale(self) -> list[tuple[str, dict]]:
+        claimed = self.redis.xautoclaim(
+            config.TASK_STREAM_KEY,
+            config.TASK_CONSUMER_GROUP,
+            self.consumer_name,
+            min_idle_time=config.TASK_CLAIM_IDLE_MS,
+            start_id="0-0",
+            count=1,
+        )
+        return list(claimed[1]) if len(claimed) > 1 else []
 
     def run(self) -> None:
-        log(f"큐 대기 시작: {config.QUEUE_KEY}")
         while True:
-            # BLPOP: 큐가 빌 때까지 블로킹. timeout=5 로 주기적으로 깨어난다.
-            # 대기 중 소켓 타임아웃 등 Redis 예외가 나도 worker 가 죽지 않고
-            # 잠시 쉬었다가 다시 대기한다.
             try:
-                popped = self.redis.blpop(config.QUEUE_KEY, timeout=5)
-            except redis.exceptions.RedisError as error:
-                log(f"큐 대기 재시도: {error}")
+                ensure_task_consumer_group(self.redis)
+                break
+            except Exception as error:  # noqa: BLE001
+                log("group_create_retry", level="warning", error=str(error))
                 time.sleep(1)
-                continue
-            if popped is None:
-                continue
 
-            _, raw = popped
+        log(
+            "stream_waiting",
+            stream=config.TASK_STREAM_KEY,
+            group=config.TASK_CONSUMER_GROUP,
+            consumer=self.consumer_name,
+        )
+        while True:
             try:
-                task = json.loads(raw)
-            except json.JSONDecodeError:
-                log(f"잘못된 작업 형식 무시: {raw!r}")
-                continue
-
-            try:
-                self.handle(task)
-            except Exception as error:  # noqa: BLE001 - Worker는 죽으면 안 된다
-                log(f"작업 실패: {error}")
-                traceback.print_exc()
-                self._update_job(
-                    task["job_id"], status="failed", error=str(error)
-                )
-                self._release_lock(int(task["record_id"]))
+                entries = self._claim_stale()
+                if not entries:
+                    response = self.redis.xreadgroup(
+                        config.TASK_CONSUMER_GROUP,
+                        self.consumer_name,
+                        streams={config.TASK_STREAM_KEY: ">"},
+                        count=1,
+                        block=5_000,
+                    )
+                    entries = response[0][1] if response else []
+                for entry_id, fields in entries:
+                    self._process_entry(entry_id, fields)
+            except Exception as error:  # noqa: BLE001
+                if "NOGROUP" in str(error):
+                    try:
+                        ensure_task_consumer_group(self.redis)
+                    except redis.RedisError as group_error:
+                        log(
+                            "group_recreate_failed",
+                            level="warning",
+                            error=str(group_error),
+                        )
+                log("stream_read_retry", level="warning", error=str(error))
+                time.sleep(1)
 
 
 def main() -> None:
-    worker = PredictionWorker()
-    worker.run()
+    PredictionWorker().run()
 
 
 if __name__ == "__main__":

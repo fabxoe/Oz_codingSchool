@@ -5,12 +5,13 @@
 
 권한: 승인된 사용자(staff, admin). 승인 대기(pending)는 접근할 수 없다.
 
-추론은 이 프로세스에서 하지 않는다. 모델이 thread-safe 하지 않고
-CPU를 오래 점유하므로, 별도 Worker 프로세스가 Redis 큐를 통해 처리한다.
+추론은 이 프로세스에서 하지 않는다. FastAPI는 Redis 큐에 작업을 등록한 뒤
+결과 채널을 Subscribe하며 대기하고, Worker가 추론 후 publish한 결과를
+받으면 그때 DB에 저장하고 응답한다.
 """
 
 import redis.asyncio as redis
-from fastapi import APIRouter, Depends, Path, Response, status
+from fastapi import APIRouter, Depends, Path, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db.databases import async_get_db
@@ -18,7 +19,6 @@ from app.core.redis_client import get_redis
 from app.core.security import require_roles
 from app.models.user import Role, User
 from app.schemas.prediction import (
-    PredictionJobResponse,
     PredictionListResponse,
     PredictionRequestResponse,
 )
@@ -35,15 +35,15 @@ require_approved_user = require_roles(Role.STAFF, Role.ADMIN)
 @router.post(
     "/medical-records/{record_id}/predictions",
     response_model=PredictionRequestResponse,
-    status_code=status.HTTP_202_ACCEPTED,
+    status_code=status.HTTP_200_OK,
     summary="폐렴 예측 요청",
     responses={
-        200: {"description": "이미 저장된 예측 결과가 있어 즉시 반환"},
-        202: {"description": "추론 작업이 큐에 등록됨. job_id 로 상태를 조회"},
+        200: {"description": "예측 완료(캐시 또는 새 추론 결과)를 응답"},
+        422: {"description": "X-ray 이미지가 없어 예측 불가"},
+        504: {"description": "결과 대기 시간 초과"},
     },
 )
 async def request_prediction(
-    response: Response,
     record_id: int = Path(..., ge=1),
     current_user: User = Depends(require_approved_user),
     db: AsyncSession = Depends(async_get_db),
@@ -51,37 +51,14 @@ async def request_prediction(
 ):
     """예측을 요청한다.
 
-    같은 진료기록에 같은 모델의 결과가 이미 있으면 추론하지 않고 200으로 바로 준다.
-    새로 추론해야 하면 작업만 등록하고 202를 반환한다. (NFR-PRED-002: 3초 이내 응답)
+    같은 진료기록에 같은 모델의 결과가 이미 있으면 추론하지 않고 즉시 반환한다.
+    새로 추론해야 하면 큐에 작업을 등록하고, 결과 채널을 Subscribe하며
+    Worker의 응답을 기다렸다가 DB에 저장한 뒤 반환한다.
     """
     body, status_code = await PredictionService.request_prediction(
         db, redis_client, record_id
     )
-    # 캐시 히트면 200, 신규 작업이면 202로 응답 코드를 바꾼다.
-    response.status_code = status_code
     return body
-
-
-# [REQ-PRED-001 보조] 비동기 작업 상태 조회
-@router.get(
-    "/predictions/jobs/{job_id}",
-    response_model=PredictionJobResponse,
-    status_code=status.HTTP_200_OK,
-    summary="예측 작업 상태 조회",
-)
-async def get_prediction_job(
-    job_id: str = Path(..., min_length=8, max_length=64),
-    current_user: User = Depends(require_approved_user),
-    db: AsyncSession = Depends(async_get_db),
-    redis_client: redis.Redis = Depends(get_redis),
-):
-    """작업 상태를 조회한다.
-
-    status: queued | processing | done | failed
-    done 이면 result 에 예측 결과가 담긴다.
-    클라이언트는 1초 간격으로 폴링하고 done/failed 를 받으면 중단한다.
-    """
-    return await PredictionService.get_job(db, redis_client, job_id)
 
 
 # [REQ-PRED-002] 폐렴 예측 결과 목록 조회

@@ -30,7 +30,6 @@ from worker.redis_client import (
     result_channel,
 )
 
-
 def log(event: str, *, level: str = "info", **fields: Any) -> None:
     print(
         json.dumps(
@@ -46,7 +45,6 @@ def log(event: str, *, level: str = "info", **fields: Any) -> None:
         ),
         flush=True,
     )
-
 
 def resolve_image_path(image_url: str) -> Path:
     relative = image_url.removeprefix("/media/").lstrip("/")

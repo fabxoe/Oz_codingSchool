@@ -21,6 +21,7 @@ from sqlalchemy import create_engine, text
 
 from worker import config
 from worker.model import PneumoniaEnsemble
+from worker.redis_client import job_key, lock_key, redis_client
 
 
 def log(message: str) -> None:
@@ -41,14 +42,8 @@ class PredictionWorker:
 
     def __init__(self) -> None:
         log("Redis 연결 중...")
-        self.redis = redis.Redis(
-            host=config.REDIS_HOST,
-            port=config.REDIS_PORT,
-            decode_responses=True,
-            # 유휴 상태에서 연결이 끊기지 않도록 keepalive 와 주기적 health check 를 켠다.
-            socket_keepalive=True,
-            health_check_interval=30,
-        )
+        # 연결 설정은 worker/redis_client.py 에서 관리한다.
+        self.redis = redis_client
 
         log("DB 연결 중...")
         # pool_pre_ping: 오래 대기하다 끊긴 커넥션을 자동으로 되살린다.
@@ -63,16 +58,13 @@ class PredictionWorker:
     # 작업 상태 관리
     # ------------------------------------------------------------
 
-    def _job_key(self, job_id: str) -> str:
-        return f"{config.JOB_KEY_PREFIX}{job_id}"
-
     def _update_job(self, job_id: str, **fields) -> None:
-        key = self._job_key(job_id)
+        key = job_key(job_id)
         self.redis.hset(key, mapping={k: str(v) for k, v in fields.items()})
         self.redis.expire(key, config.JOB_TTL_SECONDS)
 
     def _release_lock(self, record_id: int) -> None:
-        self.redis.delete(f"{config.LOCK_KEY_PREFIX}{record_id}")
+        self.redis.delete(lock_key(record_id))
 
     # ------------------------------------------------------------
     # DB

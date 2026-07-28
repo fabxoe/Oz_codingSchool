@@ -11,7 +11,7 @@
     > 
     > 
     > 
-    > !7일차_admin.png
+    > ![관리자 회원 관리 화면](./docs/images/7일차_admin.png)
     > 
 
 #### 2. 인증(Authentication) 및 UI 연동 테스트
@@ -25,7 +25,7 @@
     > 
     > 
     > 
-    > !7일차_login.png
+    >![로그인 화면](./docs/images/7일차_login.png)
     > 
 
 ### 3. 환자 관리(Patient Management) 및 진료기록 연동 테스트
@@ -39,7 +39,7 @@
 > 
 > 
 > 
-> !7일차_patient_detail.png
+> ![환자 상세 화면](./docs/images/7일차_patient_detail.png)
 > 
 
 ### 4. AI 의료 영상 예측 모델(Inference) 연동 테스트
@@ -53,7 +53,7 @@
 > 
 > 
 > 
-> !7일차_record_detail.png
+> ![환자 상세 화면](./docs/images/7일차_record_detail.png)
 > 
 
 ### 5. 예외 처리(Error Handling) 및 권한(RBAC) 검증 테스트
@@ -67,7 +67,7 @@
 > 
 > 
 > 
-> !7일차_predict_result.png
+> ![예측 결과 화면](./docs/images/7일차_predict_result.png)
 > 
-> !7일차_signup2.png
+> ![회원가입 화면](./docs/images/7일차_signup2.png)
 > 

@@ -1,6 +1,6 @@
-# 3단계: Redis Streams 신뢰성 보완
+# advanced_redis_impl 3단계: Redis Streams 신뢰성 보완
 
-기준 브랜치: `stage3/task-contract-observability`
+기준 변경 단위: `advanced_redis_impl/task-contract-observability`
 
 참고자료:
 

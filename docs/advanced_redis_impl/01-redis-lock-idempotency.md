@@ -1,4 +1,4 @@
-# 1단계: Redis 중복 방지와 DB 멱등성
+# advanced_redis_impl 1단계: Redis 중복 방지와 DB 멱등성
 
 기준 브랜치: `rohan-four@d31bd84`
 

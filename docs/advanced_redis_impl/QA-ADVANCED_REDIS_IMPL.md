@@ -1,4 +1,4 @@
-# Stage 3 QA 결과
+# advanced_redis_impl QA 결과
 
 검증일: 2026-07-28
 
@@ -56,8 +56,8 @@ RUN_REDIS_INTEGRATION=1 uv run python -m unittest \
 uv run alembic upgrade head
 uv run alembic current
 docker compose config --quiet
-docker build -f worker/Dockerfile -t stage3-ai-worker-contract-test .
-docker run --rm stage3-ai-worker-contract-test \
+docker build -f worker/Dockerfile -t advanced-redis-impl-ai-worker-contract-test .
+docker run --rm advanced-redis-impl-ai-worker-contract-test \
   python -c "from shared.task_contract import PredictionTask; import worker.main"
 ```
 

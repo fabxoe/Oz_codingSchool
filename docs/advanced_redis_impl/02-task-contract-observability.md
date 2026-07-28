@@ -1,6 +1,6 @@
-# 2단계: 작업 계약, 관측성, 의존성 분리
+# advanced_redis_impl 2단계: 작업 계약, 관측성, 의존성 분리
 
-기준 브랜치: `stage3/redis-lock-idempotency`
+기준 변경 단위: `advanced_redis_impl/redis-lock-idempotency`
 
 참고자료:
 [Distributed Task Queue with Python, asyncio and Redis](https://dzone.com/articles/distributed-task-queue-python-asyncio-redis)

@@ -32,7 +32,6 @@ from worker.redis_client import (
     result_channel,
 )
 
-
 def log(message: str) -> None:
     """컨테이너 로그에 바로 보이도록 시각을 붙여 출력한다."""
     print(f"[worker {datetime.now():%H:%M:%S}] {message}", flush=True)

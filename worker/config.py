@@ -6,31 +6,23 @@ Worker 컨테이너에는 FastAPI 코드가 없으므로 pydantic-settings 대�
 """
 
 import os
-from urllib.parse import quote_plus
-
-# --- DB ---
-DB_USER = os.getenv("DB_USER", "root")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "password1234")
-DB_HOST = os.getenv("DB_HOST", "mysql")
-DB_PORT = os.getenv("DB_PORT", "3306")
-DB_NAME = os.getenv("DB_NAME", "ai_health")
-
-# Worker는 비동기가 필요 없으므로 동기 드라이버(pymysql)를 쓴다.
-# 비밀번호에 @, ! 같은 특수문자가 있으면 URL 파싱이 깨지므로 반드시 인코딩한다.
-DATABASE_URL = (
-    f"mysql+pymysql://{DB_USER}:{quote_plus(DB_PASSWORD)}"
-    f"@{DB_HOST}:{DB_PORT}/{DB_NAME}"
-)
 
 # --- Redis ---
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 
-QUEUE_KEY = "pneumonia:queue"
+TASK_STREAM_KEY = "pneumonia:tasks"
+RESULT_STREAM_KEY = "pneumonia:results"
+TASK_DLQ_KEY = "pneumonia:tasks:dlq"
+TASK_CONSUMER_GROUP = "pneumonia-workers"
 JOB_KEY_PREFIX = "pneumonia:job:"
 LOCK_KEY_PREFIX = "pneumonia:lock:"
+RESULT_CHANNEL_PREFIX = "pneumonia:result:"
 
 JOB_TTL_SECONDS = 60 * 60  # 1시간
+TASK_CLAIM_IDLE_MS = 60_000
+MAX_TASK_ATTEMPTS = 3
+TASK_BACKOFF_SECONDS = (1, 2, 4)
 
 # --- 파일 ---
 # 업로드된 X-ray 이미지가 저장된 위치.

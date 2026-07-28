@@ -20,7 +20,7 @@ WORKDIR /code
 
 # 의존성 목록만 먼저 복사 → 코드가 바뀌어도 설치 단계를 캐시에서 재사용
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-install-project
+RUN uv sync --frozen --no-install-project --only-group app
 
 # 가상환경의 실행 파일을 PATH 에 추가 (uvicorn 등을 바로 실행)
 ENV PATH="/code/.venv/bin:$PATH"

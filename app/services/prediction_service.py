@@ -18,7 +18,6 @@ import asyncio
 import json
 import time
 import uuid
-from datetime import datetime
 
 import redis.asyncio as redis
 from fastapi import HTTPException, status
@@ -35,6 +34,7 @@ from app.core.redis_client import (
 )
 from app.models.ai_analysis_result import AIAnalysisResult
 from app.repositories.prediction_repository import PredictionRepository
+from shared.task_contract import PredictionTask
 
 # 현재 서비스에서 사용하는 모델 식별자.
 # 캐싱 판단(xray_image_id + ai_model)의 기준이 되므로 모델 교체 시 이 값을 바꾼다.
@@ -171,6 +171,7 @@ class PredictionService:
         subscribed_channel = None
         owns_lock = False
         task_enqueued = False
+        task = None
 
         try:
             # 4 — 같은 X-ray/모델이 이미 처리 중이면, 새 작업을 또 만들지 않고
@@ -202,6 +203,13 @@ class PredictionService:
             is_new_job = owns_lock
             if is_new_job:
                 # 5 — 락을 획득한 요청만 새 작업 상태를 만든다.
+                task = PredictionTask.create(
+                    job_id=job_id,
+                    record_id=record_id,
+                    xray_image_id=xray.id,
+                    image_url=xray.image_url,
+                    ai_model=AI_MODEL_NAME,
+                )
                 await redis_client.hset(
                     job_key(job_id),
                     mapping={
@@ -209,7 +217,7 @@ class PredictionService:
                         "record_id": str(record_id),
                         "xray_image_id": str(xray.id),
                         "ai_model": AI_MODEL_NAME,
-                        "created_at": datetime.now().isoformat(),
+                        "created_at": task.created_at,
                     },
                 )
                 await redis_client.expire(job_key(job_id), JOB_TTL_SECONDS)
@@ -221,17 +229,10 @@ class PredictionService:
             await pubsub.subscribe(subscribed_channel)
 
             if is_new_job:
+                assert task is not None
                 await redis_client.rpush(
                     QUEUE_KEY,
-                    json.dumps(
-                        {
-                            "job_id": job_id,
-                            "record_id": record_id,
-                            "xray_image_id": xray.id,
-                            "image_url": xray.image_url,
-                            "ai_model": AI_MODEL_NAME,
-                        }
-                    ),
+                    task.to_json(),
                 )
                 task_enqueued = True
 

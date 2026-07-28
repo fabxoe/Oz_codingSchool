@@ -49,11 +49,6 @@ services:
       context: .
       dockerfile: worker/Dockerfile
     environment:
-      DB_HOST: mysql
-      DB_PORT: 3306
-      DB_NAME: ${DB_NAME}
-      DB_USER: root
-      DB_PASSWORD: ${DB_ROOT_PASSWORD}
       REDIS_HOST: redis
       REDIS_PORT: 6379
       MEDIA_ROOT: /app/media
@@ -65,7 +60,6 @@ services:
       # API 서버가 저장한 X-ray 이미지를 읽어야 한다
       - media_volume:/app/media
     depends_on:
-      - mysql
       - redis
 
   mysql:

@@ -18,10 +18,9 @@ from __future__ import annotations
 import json
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-
-from sqlalchemy import create_engine, text
+from typing import Any, Callable
 
 from worker import config
 from worker.model import PneumoniaEnsemble
@@ -31,11 +30,25 @@ from worker.redis_client import (
     release_lock,
     result_channel,
 )
+from shared.task_contract import PredictionTask, TaskValidationError
 
 
-def log(message: str) -> None:
-    """컨테이너 로그에 바로 보이도록 시각을 붙여 출력한다."""
-    print(f"[worker {datetime.now():%H:%M:%S}] {message}", flush=True)
+def log(event: str, *, level: str = "info", **fields: Any) -> None:
+    """검색 가능한 한 줄 JSON 로그를 stdout에 기록한다."""
+    print(
+        json.dumps(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "level": level,
+                "service": "ai-worker",
+                "event": event,
+                **fields,
+            },
+            ensure_ascii=False,
+            default=str,
+        ),
+        flush=True,
+    )
 
 
 def resolve_image_path(image_url: str) -> Path:
@@ -50,18 +63,20 @@ def resolve_image_path(image_url: str) -> Path:
 class PredictionWorker:
 
     def __init__(self) -> None:
-        log("Redis 연결 중...")
+        log("redis_connecting")
         self.redis = create_redis_client()
 
-        log("DB 연결 중...")
-        # pool_pre_ping: 오래 대기하다 끊긴 커넥션을 자동으로 되살린다.
-        # Worker는 이제 조회(이미지 경로 확인)에만 DB를 쓰고, 결과 저장은 하지 않는다.
-        self.engine = create_engine(config.DATABASE_URL, pool_pre_ping=True)
-
-        log("모델 로딩 중... (약 609MB, 시간이 걸립니다)")
-        started = time.time()
+        log("model_loading", model=config.AI_MODEL_NAME)
+        started = time.perf_counter()
         self.predictor = PneumoniaEnsemble()
-        log(f"모델 로딩 완료 ({time.time() - started:.1f}초)")
+        self.handlers: dict[str, Callable[[PredictionTask], dict[str, object]]] = {
+            "predict_pneumonia": self.predict_pneumonia,
+        }
+        log(
+            "model_loaded",
+            model=config.AI_MODEL_NAME,
+            elapsed_seconds=round(time.perf_counter() - started, 3),
+        )
 
     # ------------------------------------------------------------
     # 작업 상태 관리 (참고용 상태 기록. 실제 응답은 Pub/Sub으로 전달된다)
@@ -96,53 +111,58 @@ class PredictionWorker:
         )
 
     # ------------------------------------------------------------
-    # DB (조회 전용 — 결과 저장은 더 이상 Worker의 책임이 아니다)
+    # 작업 Handler
     # ------------------------------------------------------------
 
-    def _fetch_image_url(self, xray_image_id: int) -> str | None:
-        """작업 생성 시 확정된 X-ray 이미지 URL을 가져온다."""
-        with self.engine.connect() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT image_url FROM xray_images "
-                    "WHERE id = :xray_image_id"
-                ),
-                {"xray_image_id": xray_image_id},
-            ).first()
-        return row[0] if row else None
+    def predict_pneumonia(self, task: PredictionTask) -> dict[str, object]:
+        """메시지에 고정된 이미지로 동기 추론한다."""
+        if task.ai_model != config.AI_MODEL_NAME:
+            raise ValueError(f"지원하지 않는 AI 모델입니다: {task.ai_model}")
 
-    # ------------------------------------------------------------
-    # 작업 처리
-    # ------------------------------------------------------------
+        image_path = resolve_image_path(task.image_url)
+        if not image_path.exists():
+            raise FileNotFoundError(f"이미지 파일을 찾을 수 없습니다: {image_path}")
+        return self.predictor.predict(image_path)
 
-    def handle(self, task: dict) -> None:
-        job_id = task["job_id"]
-        record_id = int(task["record_id"])
-        xray_image_id = int(task["xray_image_id"])
-        ai_model = task["ai_model"]
+    def handle(self, task: PredictionTask) -> None:
+        job_id = task.job_id
+        record_id = task.record_id
+        xray_image_id = task.xray_image_id
+        ai_model = task.ai_model
+        queued_at = datetime.fromisoformat(task.created_at)
+        if queued_at.tzinfo is None:
+            queued_at = queued_at.replace(tzinfo=timezone.utc)
+        queue_wait_seconds = max(
+            0.0,
+            (datetime.now(timezone.utc) - queued_at).total_seconds(),
+        )
 
         log(
-            f"작업 시작 job={job_id} record={record_id} "
-            f"xray={xray_image_id} model={ai_model}"
+            "task_started",
+            job_id=job_id,
+            task_name=task.task_name,
+            record_id=record_id,
+            xray_image_id=xray_image_id,
+            ai_model=ai_model,
+            attempt=task.attempt,
+            queue_wait_seconds=round(queue_wait_seconds, 3),
         )
         self._update_job(job_id, status="processing")
 
-        # 1. 이미지 경로 확인
-        image_url = self._fetch_image_url(xray_image_id)
-        if image_url is None:
-            raise FileNotFoundError("진료기록에 연결된 X-ray 이미지가 없습니다.")
-
-        image_path = resolve_image_path(image_url)
-        if not image_path.exists():
-            raise FileNotFoundError(f"이미지 파일을 찾을 수 없습니다: {image_path}")
-
-        # 2. 추론
-        started = time.time()
-        result = self.predictor.predict(image_path)
-        elapsed = time.time() - started
+        handler = self.handlers.get(task.task_name)
+        if handler is None:
+            raise ValueError(f"등록되지 않은 작업입니다: {task.task_name}")
+        started = time.perf_counter()
+        result = handler(task)
+        inference_seconds = time.perf_counter() - started
+        total_seconds = queue_wait_seconds + inference_seconds
         log(
-            f"추론 완료 ({elapsed:.2f}초) "
-            f"폐렴={result['is_pneumonia']} confidence={result['confidence']:.4f}"
+            "inference_completed",
+            job_id=job_id,
+            is_pneumonia=result["is_pneumonia"],
+            confidence=round(float(result["confidence"]), 4),
+            inference_seconds=round(inference_seconds, 3),
+            total_seconds=round(total_seconds, 3),
         )
 
         # 3. Pub/Sub은 구독 전 메시지를 보관하지 않으므로, 결과를 Hash에 먼저
@@ -153,8 +173,12 @@ class PredictionWorker:
             "record_id": record_id,
             "xray_image_id": xray_image_id,
             "ai_model": ai_model,
+            "attempt": task.attempt,
             "is_pneumonia": result["is_pneumonia"],
             "confidence": result["confidence"],
+            "queue_wait_seconds": round(queue_wait_seconds, 6),
+            "inference_seconds": round(inference_seconds, 6),
+            "total_seconds": round(total_seconds, 6),
         }
         self._update_job(
             job_id,
@@ -165,10 +189,10 @@ class PredictionWorker:
         # 4. FastAPI가 subscribe 중인 채널로 결과를 전달한다.
         self._publish_result(job_id, payload)
         self._release_lock(xray_image_id, ai_model, job_id)
-        log(f"작업 완료 job={job_id}")
+        log("task_completed", job_id=job_id)
 
     def run(self) -> None:
-        log(f"큐 대기 시작: {config.QUEUE_KEY}")
+        log("queue_waiting", queue=config.QUEUE_KEY)
         while True:
             # BLPOP: 큐가 빌 때까지 블로킹. timeout=5 로 주기적으로 깨어난다.
             # 여러 워커가 동시에 BLPOP을 걸어도, Redis가 원자적으로 처리하므로
@@ -176,7 +200,7 @@ class PredictionWorker:
             try:
                 popped = self.redis.blpop(config.QUEUE_KEY, timeout=5)
             except Exception as error:  # noqa: BLE001 - 연결 문제로 죽으면 안 된다
-                log(f"큐 대기 재시도: {error}")
+                log("queue_read_retry", level="warning", error=str(error))
                 time.sleep(1)
                 continue
             if popped is None:
@@ -184,26 +208,37 @@ class PredictionWorker:
 
             _, raw = popped
             try:
-                task = json.loads(raw)
-            except json.JSONDecodeError:
-                log(f"잘못된 작업 형식 무시: {raw!r}")
+                task = PredictionTask.from_json(raw)
+            except TaskValidationError as error:
+                log(
+                    "invalid_task_rejected",
+                    level="error",
+                    error=str(error),
+                    raw=raw,
+                )
                 continue
 
             try:
                 self.handle(task)
             except Exception as error:  # noqa: BLE001 - Worker는 죽으면 안 된다
-                log(f"작업 실패: {error}")
+                log(
+                    "task_failed",
+                    level="error",
+                    job_id=task.job_id,
+                    error=str(error),
+                )
                 traceback.print_exc()
-                job_id = str(task.get("job_id", "unknown"))
-                record_id = int(task.get("record_id", 0))
-                xray_image_id = int(task.get("xray_image_id", 0))
-                ai_model = str(task.get("ai_model", config.AI_MODEL_NAME))
+                job_id = task.job_id
+                record_id = task.record_id
+                xray_image_id = task.xray_image_id
+                ai_model = task.ai_model
                 payload = {
                     "status": "failed",
                     "job_id": job_id,
                     "record_id": record_id,
                     "xray_image_id": xray_image_id,
                     "ai_model": ai_model,
+                    "attempt": task.attempt,
                     "error": str(error),
                 }
                 self._update_job(

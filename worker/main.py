@@ -30,6 +30,7 @@ from worker.redis_client import (
     release_lock,
     result_channel,
 )
+
 from shared.task_contract import PredictionTask, TaskValidationError
 
 
@@ -49,7 +50,6 @@ def log(event: str, *, level: str = "info", **fields: Any) -> None:
         ),
         flush=True,
     )
-
 
 def resolve_image_path(image_url: str) -> Path:
     """DB에 저장된 URL을 실제 파일 경로로 바꾼다.

@@ -85,12 +85,14 @@ jobs:
           set -euo pipefail
 
           redis-cli ping | grep -q PONG
+          test "$(redis-cli --raw CONFIG GET appendonly | tail -n 1)" = "yes"
+          test "$(redis-cli --raw CONFIG GET appendfsync | tail -n 1)" = "everysec"
 
           for attempt in {1..90}; do
-            if grep -q "큐 대기 시작" \
+            if grep -q '"event": "stream_waiting"' \
               "$HOME/Library/Logs/ai-health-worker.log" 2>/dev/null; then
               echo "Prediction worker is ready."
-              exit 0
+              break
             fi
 
             if ! launchctl print \
@@ -103,7 +105,17 @@ jobs:
             sleep 2
           done
 
-          echo "Prediction worker did not become ready."
-          tail -n 100 "$HOME/Library/Logs/ai-health-worker.log" || true
-          tail -n 100 "$HOME/Library/Logs/ai-health-worker.err.log" || true
-          exit 1
+          grep -q '"event": "stream_waiting"' \
+            "$HOME/Library/Logs/ai-health-worker.log" 2>/dev/null || {
+              echo "Prediction worker did not become ready."
+              tail -n 100 "$HOME/Library/Logs/ai-health-worker.log" || true
+              tail -n 100 "$HOME/Library/Logs/ai-health-worker.err.log" || true
+              exit 1
+            }
+
+          redis-cli --raw XINFO GROUPS pneumonia:tasks |
+            grep -q "pneumonia-workers"
+          redis-cli --raw XINFO GROUPS pneumonia:results |
+            grep -q "pneumonia-api"
+
+          echo "Prediction runtime verification passed."

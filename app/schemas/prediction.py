@@ -64,6 +64,8 @@ class PredictionJobResponse(BaseModel):
 
     job_id: str
     record_id: int
-    status: str = Field(description="queued | processing | done | failed")
+    status: str = Field(
+        description="queued | processing | retrying | done | failed"
+    )
     result: PredictionResult | None = None
     error: str | None = None

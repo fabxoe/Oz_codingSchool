@@ -536,10 +536,115 @@ worker/models/pneumonia_ensemble_v1/
 ├── manifest.json
 ├── rank_reference_oof.npz
 ├── convnext_tiny_fold0.pt ... fold4.pt
-└── efficientnet_b0_fold0.pt ... fold4.pt
+├── efficientnet_b0_fold0.pt ... fold4.pt
+└── competition_reference/
+    └── exp132_contrast_drop_test_0267_submit.csv
 ```
 
-총 10개의 checkpoint를 Worker 시작 시 한 번 로드합니다.
+총 10개의 checkpoint, 약 609MiB를 Worker 시작 시 한 번 로드합니다.
+각 파일의 크기와 SHA-256은 `manifest.json`에 기록되어 있어 전달받은 모델
+파일의 누락이나 손상을 확인할 수 있습니다.
+
+#### 모델 사양
+
+| 항목 | 사양 |
+|---|---|
+| 모델 식별자 | `pneumonia_ensemble_v1` |
+| 목적 | 흉부 X-ray의 `NORMAL(0)`·`PNEUMONIA(1)` 이진 분류 |
+| 입력 | RGB 3채널, 224×224 |
+| 정규화 | ImageNet mean `(0.485, 0.456, 0.406)`, std `(0.229, 0.224, 0.225)` |
+| 첫 번째 모델군 | ConvNeXt-Tiny 5-fold, checkpoint 5개 |
+| 두 번째 모델군 | EfficientNet-B0 5-fold, checkpoint 5개 |
+| 분류 Head | 각 backbone의 마지막 계층을 2-class Linear 계층으로 교체 |
+| 파라미터 | ConvNeXt-Tiny 1개 27,821,666개, EfficientNet-B0 1개 4,010,110개 |
+| 전체 로드 파라미터 | 10개 모델 합계 159,158,880개 |
+| Meta model | `RidgeClassifier`, `alpha=3000` |
+| 최종 판정 | `decision_score >= 0.025`이면 `PNEUMONIA` |
+| 실행 장치 | CUDA → Apple MPS → CPU 순서로 자동 선택 |
+| 주요 출력 | `is_pneumonia`, `confidence`, `pneumonia_probability`, `decision_score` |
+
+#### 모델이 만들어진 과정
+
+현재 모델 번들의 checkpoint, OOF reference, manifest와 실제 추론 코드를
+기준으로 확인되는 생성 과정은 다음 7단계입니다.
+
+OOF(Out-of-Fold)는 각 이미지가 자신을 학습에 사용하지 않은 fold 모델로부터
+받은 검증 예측값입니다. 학습 데이터에 대한 직접 예측보다 stacking 입력의
+과적합을 줄이기 위해 사용합니다.
+
+1. 흉부 X-ray를 RGB로 변환하고 224×224로 resize한 뒤 ImageNet 통계로
+   정규화합니다.
+2. ConvNeXt-Tiny와 EfficientNet-B0의 마지막 분류 계층을 2-class 출력으로
+   변경합니다.
+3. 두 모델군을 각각 5-fold로 학습하여 총 10개 `state_dict` checkpoint를
+   생성합니다.
+4. 추론할 때 각 fold의 Softmax 폐렴 확률을 평균하여 모델군별 확률
+   `cnx_prob1`, `eff_prob1`을 만듭니다.
+5. 두 확률로부터 확률, OOF 기준 percentile rank, class margin, uncertainty,
+   예측 class를 계산하여 총 10개 stacking 특징을 만듭니다.
+6. 이 10개 특징을 `RidgeClassifier`에 입력하여 `decision_score`를 계산합니다.
+7. `decision_score`가 임계값 `0.025` 이상이면 폐렴, 미만이면 정상으로
+   판정합니다.
+
+```text
+X-ray
+  ├─ ConvNeXt-Tiny 5-fold ── 평균 확률 ─┐
+  └─ EfficientNet-B0 5-fold ─ 평균 확률 ─┤
+                                         ├─ 10개 stacking 특징
+OOF reference ───────── percentile rank ─┘
+                         ↓
+                RidgeClassifier(alpha=3000)
+                         ↓
+              decision_score >= 0.025
+                         ↓
+                  NORMAL / PNEUMONIA
+```
+
+10개 stacking 특징은 다음과 같습니다.
+
+| 구분 | 특징 |
+|---|---|
+| 폐렴 확률 2개 | `cnx_prob1`, `eff_prob1` |
+| OOF percentile rank 2개 | `cnx_rank`, `eff_rank` |
+| 두 class 확률 차이 2개 | `cnx_margin`, `eff_margin` |
+| 경계 불확실성 2개 | `cnx_uncertainty`, `eff_uncertainty` |
+| 모델군별 예측 class 2개 | `cnx_pred`, `eff_pred` |
+
+단일 이미지 서비스는 함께 들어온 이미지들끼리 순위를 계산하지 않습니다.
+학습 시 저장한 OOF 확률 분포 `rank_reference_oof.npz`를 경험적 누적분포로
+사용하여, 한 장의 폐렴 확률이 기존 OOF 분포의 어느 percentile에 있는지
+계산합니다. 따라서 요청 batch의 구성에 따라 한 이미지의 결과가 달라지는
+문제를 피합니다.
+
+`RidgeClassifier`는 확률 보정 모델이 아니므로 `decision_score`가 실제 최종
+class 판정값입니다. 응답의 `pneumonia_probability`는 두 5-fold 모델군의
+폐렴 확률 평균이며, `confidence`는 최종 class 방향으로 표현한 이 평균값입니다.
+두 값을 임상적으로 보정된 질병 확률로 해석해서는 안 됩니다.
+
+#### 모델 계보와 성능 기록
+
+| 구분 | 기록 |
+|---|---|
+| 재현 가능한 서비스 pipeline | `EXP-56` |
+| EXP-56 competition public score | `0.9583333333` |
+| 최종 competition 제출물 | `EXP-132` |
+| EXP-132 competition public score | `0.9663461538` |
+| EXP-132 competition rank | `6` |
+| 두 제출물의 차이 | test 예측 5행을 `1 → 0`으로 변경 |
+
+`EXP-132`는 새로 학습한 별도 모델 checkpoint가 아니라 최종 competition
+제출 CSV입니다. 현재 Worker는 파일명별 보정 규칙을 적용하지 않고 일반화 가능한
+`EXP-56`의 10-checkpoint pipeline을 사용합니다. 위 score와 rank는 competition
+기록이지 의료기관 외부 검증이나 임상 성능을 의미하지 않습니다.
+
+현재 번들에는 서비스 추론을 재현하는 데 필요한 checkpoint, meta model 계수,
+OOF reference와 전처리 정보가 포함되어 있습니다. 반면 원본 학습 dataset의
+정의, fold 생성 seed, optimizer, learning rate, batch size, epoch, augmentation,
+학습 장비와 학습 script는 포함되어 있지 않습니다. 따라서 현재 자료로 동일한
+추론 결과는 재현할 수 있지만 처음부터 동일한 모델을 재학습하는 것까지는
+재현할 수 없습니다.
+
+#### 모델 기능 검증 자료
 
 기능 검증용 X-ray는 `sample_data/pneumonia_ensemble_v1/`에 포함돼 있습니다.
 
@@ -1134,16 +1239,6 @@ redis-cli XINFO GROUPS pneumonia:results
 |---|---|
 | ![진료기록](docs/images/7일차_record_detail.png) | ![예측 결과](docs/images/7일차_predict_result.png) |
 
-### Rollback
-
-마지막 DB migration을 되돌릴 때:
-
-```bash
-uv run alembic downgrade -1
-```
-
-되돌리기 전 해당 migration이 데이터 삭제나 컬럼 제거를 포함하는지 반드시
-확인합니다.
 
 ### 알려진 범위와 한계
 

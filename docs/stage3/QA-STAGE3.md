@@ -16,7 +16,7 @@
 | 미완료 작업 복구 | ✅ | Task 60초, Result 30초 `XAUTOCLAIM` |
 | 재시도 및 DLQ | ✅ | Task 3회와 1·2·4초, Result 10회, 양쪽 DLQ |
 | app/AI 의존성 분리 | ✅ | `app`, `ai`, `dev` group; Worker runtime에 uv 없음 |
-| 전체 추론 테스트 | 🟡 | Fake Predictor 전체 Stream 경로 통과, 실제 모델 번들 없음 |
+| 전체 추론 테스트 | ✅ | Fake Predictor와 실제 609MB 모델 번들 모두 검증 |
 | QA 문서와 체크 증빙 | ✅ | 본 문서와 1·2·3단계 설계 문서 |
 
 ## 자동 테스트
@@ -98,14 +98,29 @@ lock_released=true
 검증용 DB 행과 Redis 키는 확인 직후 제거했다. 이는 Pub/Sub 메시지 유실과
 Result 중복 전달이 있어도 DB 결과가 한 행이라는 것을 확인한다.
 
-## 남은 조건부 검증
+## 실제 모델·다중 Worker 검증
 
-저장소에 `worker/models/pneumonia_ensemble_v1` 모델 번들이 없어 실제 PyTorch
-추론은 실행하지 않았다. 번들이 있는 환경에서 다음을 최종 실행한다.
+609MB `pneumonia_ensemble_v1` 번들의 체크포인트 10개, manifest,
+rank reference 파일을 확인한 뒤 Worker 두 개를 실행했다.
 
 ```bash
-docker compose up --build --scale ai-worker=2
+docker compose up -d --scale ai-worker=2 ai-worker
 ```
 
-그 후 실제 X-ray로 빠른 결과 `200`, 3초 초과 `202`, 상태 API의 최종 `done`을
-확인한다. 모델이 없는 CI에서는 현재 Fake Predictor 검증이 이 경로를 대신한다.
+두 Worker 모두 약 18초에 모델 로딩을 완료하고 `pneumonia-workers` Consumer
+Group에서 대기했다. 실제 DB의 X-ray로 전체 경로를 실행한 결과:
+
+```text
+첫 요청:       202 queued (3.115초)
+Worker 대기:   0.031초
+실제 추론:     3.504초
+전체 Worker:   3.536초
+Result 저장:   done, result_id=3
+예측 결과:     is_pneumonia=true, confidence=0.7372
+동일 재요청:   200 cached=true (0.005초)
+```
+
+작업은 Worker 2가 한 번만 처리했고, Result Consumer가 DB 저장과 Result Stream
+ACK, 안전한 락 해제를 완료했다. Worker 1은 같은 작업을 중복 처리하지 않았다.
+
+모델이 없는 CI에서는 Fake Predictor 테스트가 같은 Stream 전체 경로를 검증한다.

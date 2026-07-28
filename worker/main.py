@@ -125,19 +125,21 @@ class PredictionWorker:
             f"폐렴={result['is_pneumonia']} confidence={result['confidence']:.4f}"
         )
 
-        # 3. 결과를 DB에 직접 쓰지 않고 publish한다.
-        #    FastAPI(요청을 보류 중인 그 프로세스)가 이 메시지를 받아 DB에 저장한다.
-        self._publish_result(
+        # 3. Pub/Sub은 구독 전 메시지를 보관하지 않으므로, 결과를 Hash에 먼저
+        #    기록한 뒤 publish한다. 늦게 구독한 FastAPI는 Hash에서 복구한다.
+        payload = {
+            "status": "done",
+            "is_pneumonia": result["is_pneumonia"],
+            "confidence": result["confidence"],
+        }
+        self._update_job(
             job_id,
-            {
-                "status": "done",
-                "is_pneumonia": result["is_pneumonia"],
-                "confidence": result["confidence"],
-            },
+            status="done",
+            result_payload=json.dumps(payload),
         )
 
-        # 4. 참고용 상태만 갱신 (실제 결과 전달은 이미 위에서 끝났다)
-        self._update_job(job_id, status="done")
+        # 4. FastAPI가 subscribe 중인 채널로 결과를 전달한다.
+        self._publish_result(job_id, payload)
         self._release_lock(record_id)
         log(f"작업 완료 job={job_id}")
 
@@ -168,10 +170,14 @@ class PredictionWorker:
             except Exception as error:  # noqa: BLE001 - Worker는 죽으면 안 된다
                 log(f"작업 실패: {error}")
                 traceback.print_exc()
-                self._publish_result(
-                    task["job_id"], {"status": "failed", "error": str(error)}
+                payload = {"status": "failed", "error": str(error)}
+                self._update_job(
+                    task["job_id"],
+                    status="failed",
+                    error=str(error),
+                    result_payload=json.dumps(payload),
                 )
-                self._update_job(task["job_id"], status="failed", error=str(error))
+                self._publish_result(task["job_id"], payload)
                 self._release_lock(int(task["record_id"]))
 
 

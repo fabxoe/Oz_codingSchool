@@ -32,15 +32,28 @@ for _ in {1..20}; do
 done
 redis-cli ping | grep -q PONG
 
+# Homebrew Redis도 Compose와 같은 내구성 정책을 사용한다. CONFIG REWRITE로
+# 재부팅 후 brew service가 다시 시작돼도 AOF 설정이 유지되게 한다.
+redis-cli --raw CONFIG SET appendonly yes | grep -q "^OK$"
+redis-cli --raw CONFIG SET appendfsync everysec | grep -q "^OK$"
+redis-cli --raw CONFIG REWRITE | grep -q "^OK$"
+test "$(redis-cli --raw CONFIG GET appendonly | tail -n 1)" = "yes"
+test "$(redis-cli --raw CONFIG GET appendfsync | tail -n 1)" = "everysec"
+
 uv python install 3.13
 mkdir -p "$(dirname "$WORKER_VENV")"
-if [[ ! -x "$WORKER_VENV/bin/python" ]]; then
-    uv venv --python 3.13 "$WORKER_VENV"
-fi
-uv pip install \
-    --python "$WORKER_VENV/bin/python" \
-    --extra-index-url https://download.pytorch.org/whl/cpu \
-    -r "$PROJECT_DIR/worker/requirements.txt"
+
+# Worker 의존성은 pyproject.toml/uv.lock의 ai group이 단일 기준이다.
+# 절대 경로의 별도 환경을 사용해 FastAPI용 프로젝트 .venv와 분리한다.
+UV_PROJECT_ENVIRONMENT="$WORKER_VENV" \
+    uv sync \
+        --locked \
+        --python 3.13 \
+        --only-group ai \
+        --no-install-project
+
+"$WORKER_VENV/bin/python" -c \
+    "import numpy, PIL, redis, torch, torchvision"
 
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 

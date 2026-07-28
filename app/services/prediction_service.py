@@ -26,17 +26,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis_client import (
     JOB_TTL_SECONDS,
-    LOCK_TTL_SECONDS,
     QUEUE_KEY,
+    acquire_lock,
     job_key,
     lock_key,
+    release_lock,
     result_channel,
 )
 from app.models.ai_analysis_result import AIAnalysisResult
 from app.repositories.prediction_repository import PredictionRepository
 
 # 현재 서비스에서 사용하는 모델 식별자.
-# 캐싱 판단(record_id + ai_model)의 기준이 되므로 모델 교체 시 이 값을 바꾼다.
+# 캐싱 판단(xray_image_id + ai_model)의 기준이 되므로 모델 교체 시 이 값을 바꾼다.
 AI_MODEL_NAME = "pneumonia_ensemble_v1"
 
 # 결과를 기다리는 최대 시간. 모델 로딩(최초 1회, 컨테이너 기준 약 4초) +
@@ -75,11 +76,19 @@ class PredictionService:
     async def _save_published_result(
         db: AsyncSession,
         redis_client: redis.Redis,
+        job_id: str,
         record_id: int,
+        xray_image_id: int,
         payload: dict,
     ) -> tuple[dict, int]:
         """Worker가 전달한 결과를 검증하고 DB에 저장한다."""
         if payload.get("status") == "failed":
+            await release_lock(
+                redis_client,
+                xray_image_id,
+                AI_MODEL_NAME,
+                job_id,
+            )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"예측 실패: {payload.get('error')}",
@@ -87,13 +96,20 @@ class PredictionService:
 
         saved = await PredictionRepository.create(
             db,
+            job_id=job_id,
             record_id=record_id,
+            xray_image_id=xray_image_id,
             is_pneumonia=payload["is_pneumonia"],
             confidence=payload["confidence"],
             ai_model=AI_MODEL_NAME,
             heatmap_url=None,
         )
-        await redis_client.delete(lock_key(record_id))
+        await release_lock(
+            redis_client,
+            xray_image_id,
+            AI_MODEL_NAME,
+            job_id,
+        )
 
         return (
             {
@@ -130,8 +146,8 @@ class PredictionService:
         await PredictionService._ensure_record_exists(db, record_id)
 
         # 2
-        image_url = await PredictionRepository.get_latest_xray_url(db, record_id)
-        if image_url is None:
+        xray = await PredictionRepository.get_latest_xray(db, record_id)
+        if xray is None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="해당 진료기록에 X-ray 이미지가 없어 예측할 수 없습니다.",
@@ -139,7 +155,7 @@ class PredictionService:
 
         # 3 — 캐시 히트. 추론 과정을 거치지 않고 저장된 데이터를 응답한다.
         cached = await PredictionRepository.get_cached_result(
-            db, record_id, AI_MODEL_NAME
+            db, xray.id, AI_MODEL_NAME
         )
         if cached is not None:
             return (
@@ -153,26 +169,46 @@ class PredictionService:
 
         pubsub = None
         subscribed_channel = None
+        owns_lock = False
+        task_enqueued = False
 
         try:
-            # 4 — 같은 진료기록이 이미 처리 중이면, 새 작업을 또 만들지 않고
+            # 4 — 같은 X-ray/모델이 이미 처리 중이면, 새 작업을 또 만들지 않고
             #     그 작업의 결과 채널을 같이 구독한다. (중복 추론 방지)
-            existing_job_id = await redis_client.get(lock_key(record_id))
-            if existing_job_id:
-                job_id = existing_job_id
-                is_new_job = False
-            else:
-                # 5 — 새 작업 등록
-                job_id = uuid.uuid4().hex
-                is_new_job = True
-                await redis_client.set(
-                    lock_key(record_id), job_id, ex=LOCK_TTL_SECONDS
+            candidate_job_id = uuid.uuid4().hex
+            job_id = ""
+            for _ in range(3):
+                owns_lock = await acquire_lock(
+                    redis_client,
+                    xray.id,
+                    AI_MODEL_NAME,
+                    candidate_job_id,
                 )
+                if owns_lock:
+                    job_id = candidate_job_id
+                    break
+                existing_job_id = await redis_client.get(
+                    lock_key(xray.id, AI_MODEL_NAME)
+                )
+                if existing_job_id:
+                    job_id = existing_job_id
+                    break
+                # 락 만료와 GET 사이의 아주 짧은 경쟁 구간이면 다시 시도한다.
+                await asyncio.sleep(0)
+
+            if not job_id:
+                raise redis.RedisError("중복 작업 락을 확인할 수 없습니다.")
+
+            is_new_job = owns_lock
+            if is_new_job:
+                # 5 — 락을 획득한 요청만 새 작업 상태를 만든다.
                 await redis_client.hset(
                     job_key(job_id),
                     mapping={
                         "status": "queued",
                         "record_id": str(record_id),
+                        "xray_image_id": str(xray.id),
+                        "ai_model": AI_MODEL_NAME,
                         "created_at": datetime.now().isoformat(),
                     },
                 )
@@ -187,8 +223,17 @@ class PredictionService:
             if is_new_job:
                 await redis_client.rpush(
                     QUEUE_KEY,
-                    json.dumps({"job_id": job_id, "record_id": record_id}),
+                    json.dumps(
+                        {
+                            "job_id": job_id,
+                            "record_id": record_id,
+                            "xray_image_id": xray.id,
+                            "image_url": xray.image_url,
+                            "ai_model": AI_MODEL_NAME,
+                        }
+                    ),
                 )
+                task_enqueued = True
 
             # 기존 작업은 구독 전에 이미 publish됐을 수 있다. Worker가 Hash에
             # 먼저 저장한 결과를 확인해 Pub/Sub의 비영속성을 보완한다.
@@ -198,7 +243,9 @@ class PredictionService:
                 return await PredictionService._save_published_result(
                     db,
                     redis_client,
+                    job_id,
                     record_id,
+                    xray.id,
                     json.loads(stored_payload),
                 )
 
@@ -217,11 +264,25 @@ class PredictionService:
                 return await PredictionService._save_published_result(
                     db,
                     redis_client,
+                    job_id,
                     record_id,
+                    xray.id,
                     payload,
                 )
 
         except redis.RedisError as error:
+            # 큐 등록 전 실패한 신규 요청만 락을 되돌린다. RPUSH 응답이 온 뒤에는
+            # Worker가 처리할 수 있으므로 소유권을 유지한다.
+            if owns_lock and not task_enqueued:
+                try:
+                    await release_lock(
+                        redis_client,
+                        xray.id,
+                        AI_MODEL_NAME,
+                        candidate_job_id,
+                    )
+                except redis.RedisError:
+                    pass
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="예측 작업 큐에 연결할 수 없습니다.",

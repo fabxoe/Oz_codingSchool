@@ -33,8 +33,43 @@ def job_key(job_id: str) -> str:
     return f"{JOB_KEY_PREFIX}{job_id}"
 
 
-def lock_key(record_id: int) -> str:
-    return f"{LOCK_KEY_PREFIX}{record_id}"
+def lock_key(xray_image_id: int, ai_model: str) -> str:
+    return f"{LOCK_KEY_PREFIX}{xray_image_id}:{ai_model}"
+
+
+async def acquire_lock(
+    client: redis.Redis,
+    xray_image_id: int,
+    ai_model: str,
+    job_id: str,
+) -> bool:
+    return bool(
+        await client.set(
+            lock_key(xray_image_id, ai_model),
+            job_id,
+            ex=LOCK_TTL_SECONDS,
+            nx=True,
+        )
+    )
+
+
+async def release_lock(
+    client: redis.Redis,
+    xray_image_id: int,
+    ai_model: str,
+    job_id: str,
+) -> bool:
+    script = """
+    if redis.call('GET', KEYS[1]) == ARGV[1] then
+        return redis.call('DEL', KEYS[1])
+    end
+    return 0
+    """
+    return bool(
+        await client.eval(
+            script, 1, lock_key(xray_image_id, ai_model), job_id
+        )
+    )
 
 
 def result_channel(job_id: str) -> str:

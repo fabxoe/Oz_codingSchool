@@ -25,7 +25,12 @@ from sqlalchemy import create_engine, text
 
 from worker import config
 from worker.model import PneumoniaEnsemble
-from worker.redis_client import create_redis_client, job_key, lock_key, result_channel
+from worker.redis_client import (
+    create_redis_client,
+    job_key,
+    release_lock,
+    result_channel,
+)
 
 
 def log(message: str) -> None:
@@ -76,23 +81,33 @@ class PredictionWorker:
         """
         self.redis.publish(result_channel(job_id), json.dumps(payload))
 
-    def _release_lock(self, record_id: int) -> None:
-        self.redis.delete(lock_key(record_id))
+    def _release_lock(
+        self,
+        xray_image_id: int,
+        ai_model: str,
+        job_id: str,
+    ) -> None:
+        """다른 작업이 새로 획득한 락은 삭제하지 않는다."""
+        release_lock(
+            self.redis,
+            xray_image_id,
+            ai_model,
+            job_id,
+        )
 
     # ------------------------------------------------------------
     # DB (조회 전용 — 결과 저장은 더 이상 Worker의 책임이 아니다)
     # ------------------------------------------------------------
 
-    def _fetch_image_url(self, record_id: int) -> str | None:
-        """진료기록에 연결된 X-ray 이미지 URL을 가져온다."""
+    def _fetch_image_url(self, xray_image_id: int) -> str | None:
+        """작업 생성 시 확정된 X-ray 이미지 URL을 가져온다."""
         with self.engine.connect() as connection:
             row = connection.execute(
                 text(
                     "SELECT image_url FROM xray_images "
-                    "WHERE record_id = :record_id "
-                    "ORDER BY id DESC LIMIT 1"
+                    "WHERE id = :xray_image_id"
                 ),
-                {"record_id": record_id},
+                {"xray_image_id": xray_image_id},
             ).first()
         return row[0] if row else None
 
@@ -103,12 +118,17 @@ class PredictionWorker:
     def handle(self, task: dict) -> None:
         job_id = task["job_id"]
         record_id = int(task["record_id"])
+        xray_image_id = int(task["xray_image_id"])
+        ai_model = task["ai_model"]
 
-        log(f"작업 시작 job={job_id} record={record_id}")
+        log(
+            f"작업 시작 job={job_id} record={record_id} "
+            f"xray={xray_image_id} model={ai_model}"
+        )
         self._update_job(job_id, status="processing")
 
         # 1. 이미지 경로 확인
-        image_url = self._fetch_image_url(record_id)
+        image_url = self._fetch_image_url(xray_image_id)
         if image_url is None:
             raise FileNotFoundError("진료기록에 연결된 X-ray 이미지가 없습니다.")
 
@@ -129,6 +149,10 @@ class PredictionWorker:
         #    기록한 뒤 publish한다. 늦게 구독한 FastAPI는 Hash에서 복구한다.
         payload = {
             "status": "done",
+            "job_id": job_id,
+            "record_id": record_id,
+            "xray_image_id": xray_image_id,
+            "ai_model": ai_model,
             "is_pneumonia": result["is_pneumonia"],
             "confidence": result["confidence"],
         }
@@ -140,7 +164,7 @@ class PredictionWorker:
 
         # 4. FastAPI가 subscribe 중인 채널로 결과를 전달한다.
         self._publish_result(job_id, payload)
-        self._release_lock(record_id)
+        self._release_lock(xray_image_id, ai_model, job_id)
         log(f"작업 완료 job={job_id}")
 
     def run(self) -> None:
@@ -170,15 +194,27 @@ class PredictionWorker:
             except Exception as error:  # noqa: BLE001 - Worker는 죽으면 안 된다
                 log(f"작업 실패: {error}")
                 traceback.print_exc()
-                payload = {"status": "failed", "error": str(error)}
+                job_id = str(task.get("job_id", "unknown"))
+                record_id = int(task.get("record_id", 0))
+                xray_image_id = int(task.get("xray_image_id", 0))
+                ai_model = str(task.get("ai_model", config.AI_MODEL_NAME))
+                payload = {
+                    "status": "failed",
+                    "job_id": job_id,
+                    "record_id": record_id,
+                    "xray_image_id": xray_image_id,
+                    "ai_model": ai_model,
+                    "error": str(error),
+                }
                 self._update_job(
-                    task["job_id"],
+                    job_id,
                     status="failed",
                     error=str(error),
                     result_payload=json.dumps(payload),
                 )
-                self._publish_result(task["job_id"], payload)
-                self._release_lock(int(task["record_id"]))
+                self._publish_result(job_id, payload)
+                if xray_image_id:
+                    self._release_lock(xray_image_id, ai_model, job_id)
 
 
 def main() -> None:

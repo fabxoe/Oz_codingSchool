@@ -17,3 +17,18 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.49",
     "uuid6>=2025.0.1",
 ]
+
+# AI 워커 전용 의존성.
+# torch/torchvision 은 수 GB에 달하므로 FastAPI 이미지에는 설치하지 않는다.
+# ai-worker 컨테이너만 이 그룹(또는 worker/requirements.txt)으로 설치해
+# 각 이미지의 용량을 최소화한다.
+#   설치: uv sync --extra ai
+[project.optional-dependencies]
+ai = [
+    "torch>=2.2.0",
+    "torchvision>=0.17.0",
+    "numpy>=2.0.0",
+    "pillow>=11.0.0",
+    "pymysql>=1.1.0",
+    "redis>=5.0.0",
+]

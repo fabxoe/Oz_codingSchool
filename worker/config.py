@@ -6,21 +6,6 @@ Worker 컨테이너에는 FastAPI 코드가 없으므로 pydantic-settings 대�
 """
 
 import os
-from urllib.parse import quote_plus
-
-# --- DB ---
-DB_USER = os.getenv("DB_USER", "root")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "password1234")
-DB_HOST = os.getenv("DB_HOST", "mysql")
-DB_PORT = os.getenv("DB_PORT", "3306")
-DB_NAME = os.getenv("DB_NAME", "ai_health")
-
-# Worker는 비동기가 필요 없으므로 동기 드라이버(pymysql)를 쓴다.
-# 비밀번호에 @, ! 같은 특수문자가 있으면 URL 파싱이 깨지므로 반드시 인코딩한다.
-DATABASE_URL = (
-    f"mysql+pymysql://{DB_USER}:{quote_plus(DB_PASSWORD)}"
-    f"@{DB_HOST}:{DB_PORT}/{DB_NAME}"
-)
 
 # --- Redis ---
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
